@@ -111,6 +111,15 @@ static uint64_t RCVASign(void) {
     return RCIsOldKernelVALayout() ? 0x4000000000ULL : kDuoVASign;
 }
 
+/* iPhone14,7 / 24A446 is the A15 target sharing the Phone16 offset row.
+ * Terminus PR #22's A15 RemoteCall behavior (common run-loop mode and the
+ * bulk read session reopened after the first exception) applies to it. */
+static BOOL RCIsA15Target(void) {
+    return KRWDuoRemoteCallCurrentTarget() ==
+            KRWDuoRemoteCallTarget24A446H18Phone16 &&
+        KRWDuoSystemValueEquals("hw.machine", "iPhone14,7");
+}
+
 enum {
     RCASTGuard = 0x1000,
     RCOSReasonGuard = 23,
@@ -1277,6 +1286,12 @@ static void RCDestroyPort(mach_port_t port) {
     if (MACH_PORT_VALID(port)) mach_port_destroy(mach_task_self(), port);
 }
 
+/* Terminus PR #22: every remote-call wait must terminate so a dead or
+ * restarted target leaves a complete, timestamped failure in the log instead
+ * of an infinite hang. Legitimate calls and run-loop pauses stay well below
+ * this bound. */
+static const mach_msg_timeout_t kRCDuoExceptionWaitTimeoutMs = 180000;
+
 static BOOL RCWaitException(mach_port_t port, RCDuoExceptionMessage *message,
                             mach_msg_timeout_t timeout, NSError **error,
                             NSString *label) {
@@ -1290,6 +1305,29 @@ static BOOL RCWaitException(mach_port_t port, RCDuoExceptionMessage *message,
     if (error) *error = RCError(31, [NSString stringWithFormat:
         @"%@ exception wait failed: 0x%x", label, kr]);
     return NO;
+}
+
+static BOOL RCWaitExceptionLogged(mach_port_t port,
+                                  RCDuoExceptionMessage *message,
+                                  mach_msg_timeout_t timeout,
+                                  NSError **error, NSString *label,
+                                  krw_log_block_t logger) {
+    RCLog(logger,
+          @"RC DUO WAIT begin label=%@ timeout_ms=%u",
+          label, (unsigned)timeout);
+    if (!RCWaitException(port, message, timeout, error, label)) {
+        RCLog(logger,
+              @"RC DUO WAIT fail label=%@ timeout_ms=%u error=%@",
+              label, (unsigned)timeout,
+              (error && *error) ? (*error).localizedDescription : @"unknown");
+        return NO;
+    }
+    RCLog(logger,
+          @"RC DUO WAIT done label=%@ exception=%u code0=0x%016llx code_count=%u",
+          label, message->exception,
+          message->codeCount ? message->code[0] : 0,
+          message->codeCount);
+    return YES;
 }
 
 static BOOL RCReplyException(RCDuoExceptionMessage *message,
@@ -9419,8 +9457,9 @@ static BOOL RCDuoRemoteDispatch(
     *pendingActive = NO;
 
     RCDuoExceptionMessage next = {0};
-    if (!RCWaitException(exceptionPort, &next, MACH_MSG_TIMEOUT_NONE,
-                         error, label)) return NO;
+    if (!RCWaitExceptionLogged(exceptionPort, &next,
+                               kRCDuoExceptionWaitTimeoutMs,
+                               error, label, logger)) return NO;
     CFAbsoluteTime timingWaited = timing ? CFAbsoluteTimeGetCurrent() : 0;
     if (timing) {
         RCLog(logger,
@@ -9608,6 +9647,17 @@ static BOOL RCDuoRunOverlay(
         RTLD_DEFAULT, "kCFRunLoopDefaultMode");
     uint64_t runLoopMode = runLoopModeSymbol ?
         *(uint64_t *)runLoopModeSymbol : 0;
+    /* Terminus PR #22: on the A15 the nested default-mode pause did not
+     * refresh SpringBoard's watchdog check-in. Use common mode there so the
+     * pauses return at once; the run stays inside the watchdog window through
+     * the read session kept open from the first exception. */
+    void *runLoopCommonModeSymbol = dlsym(
+        RTLD_DEFAULT, "kCFRunLoopCommonModes");
+    uint64_t runLoopCommonMode = runLoopCommonModeSymbol ?
+        *(uint64_t *)runLoopCommonModeSymbol : 0;
+    const BOOL useCommonRunLoopMode = RCIsA15Target() &&
+        runLoopCommonMode != 0;
+    if (useCommonRunLoopMode) runLoopMode = runLoopCommonMode;
     if (!objcMsgSend || !mallocFn || !memsetFn || !setjmpFn ||
         !difftimeFn || !atofFn || !runLoopFn || !runLoopMode) {
         if (error) *error = RCError(164,
@@ -9616,7 +9666,10 @@ static BOOL RCDuoRunOverlay(
     }
     if (!RCDuoTranslateSharedCacheAddress(
             signer, runLoopMode, NO, &runLoopMode, error,
-            @"kCFRunLoopDefaultMode")) return NO;
+            useCommonRunLoopMode ? @"kCFRunLoopCommonModes" :
+                @"kCFRunLoopDefaultMode")) return NO;
+    RCLog(logger, @"RC DUO RUNLOOP mode=%@ address=0x%016llx",
+          useCommonRunLoopMode ? @"common" : @"default", runLoopMode);
 
     uint64_t appClass = RCDuoClass(signer, "UIApplication");
     uint64_t windowClass = RCDuoClass(signer, "UIWindow");
@@ -11397,8 +11450,9 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
     RCLog(logger, @"RC DUO INJECT ast=0x%x code=0x%016llx state=issued",
           RCASTGuard, guardCode);
 
-    if (!RCWaitException(exceptionPort, &firstException, 10000,
-                         &operationError, @"SpringBoard EXC_GUARD")) {
+    if (!RCWaitExceptionLogged(exceptionPort, &firstException, 10000,
+                               &operationError, @"SpringBoard EXC_GUARD",
+                               logger)) {
         goto cleanup;
     }
     firstExceptionReceived = YES;
@@ -11430,6 +11484,22 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
             firstException.state.pc, firstException.state.sp,
             firstException.state.flags]);
         goto cleanup;
+    }
+    if (RCIsA15Target() && !readSessionOpen) {
+        /* Terminus PR #22: the A15's exact 64-bit option write loads a fresh
+         * maxq model and leaves it resident for the 1.5 s visibility timeout.
+         * Keeping the bulk read session open makes every exception-reply
+         * option write take the observed (readback-verified) route with
+         * immediate unload, so the overlay and general session fit inside
+         * SpringBoard's watchdog window. The target is already parked in the
+         * exception here; no target thread mutation occurs while it opens. */
+        if (!RCReadSessionBegin(&operationError,
+                                @"remote-call A15 reply writes")) {
+            goto cleanup;
+        }
+        readSessionOpen = YES;
+        RCLog(logger,
+              @"RC DUO BULK_SESSION opened=1 purpose=a15-reply-writes");
     }
 
     RCDuoThreadState callState = firstException.state;
@@ -11468,9 +11538,10 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
 
     // Once execution has been dispatched, this port must remain actively
     // serviced until the target parks at the return sentinel.
-    if (!RCWaitException(exceptionPort, &returnException,
-                         MACH_MSG_TIMEOUT_NONE,
-                         &operationError, @"SpringBoard getpid return")) {
+    if (!RCWaitExceptionLogged(exceptionPort, &returnException,
+                               kRCDuoExceptionWaitTimeoutMs,
+                               &operationError,
+                               @"SpringBoard getpid return", logger)) {
         goto cleanup;
     }
     returnExceptionReceived = YES;
