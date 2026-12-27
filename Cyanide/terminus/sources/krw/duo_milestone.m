@@ -995,45 +995,106 @@ allproc:
     return NO;
 }
 
-static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
-                                uint64_t *procOut, pid_t *pidOut,
-                                NSError **error) {
+/* Walk the allproc list from a seed proc comparing p_comm names.  The
+ * forward walk follows p_list.le_next; the backward walk follows
+ * le_prev (immediately after le_next in the LIST_ENTRY) and converts the
+ * stored pointer-to-link back to the owning proc.  Used when a target has
+ * no static allproc address (iPhone14,7 / 24A446): the seed is our own
+ * proc, resolved through the pid_hash table. */
+static BOOL RCWalkProcListForName(uint64_t seedProc, const char *wanted,
+                                  uint64_t slide, BOOL backward,
+                                  uint64_t *procOut, pid_t *pidOut,
+                                  NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
-    uint64_t raw = 0;
-    if (!wanted || !*wanted ||
-        !RCRead64(o->allproc + slide, &raw, error,
-                  @"allproc.lh_first")) return NO;
-    uint64_t proc = RCPointerForAccess(raw);
+    uint32_t linkOffset = backward ? o->proc_list_next + 8
+                                   : o->proc_list_next;
+    uint64_t proc = seedProc;
     uint64_t previousProc = 0;
     for (unsigned index = 0; index < 4096 && RCIsKernelPointer(proc);
          ++index) {
         char name[17] = {0};
         uint32_t pid = 0;
-        if ((index != 0) && ((index % 64) == 0)) {
-            RCLog(gRCProcFindLogger,
-                  @"RC DUO PROC-FIND name_walk index=%u proc=0x%016llx",
-                  index, (unsigned long long)proc);
-        }
         if (!RCRead(proc + o->proc_name, name, sizeof(name) - 1, error,
                     @"proc.p_comm") ||
             !RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
             return NO;
         }
+        /* Backward walk reaches the list head slot (allproc itself) past
+         * the first element; its "pid" is pointer bytes, i.e. nonsense. */
+        if (backward && (pid == 0 || pid > 4194304)) break;
+        if (!backward && (index != 0) && ((index % 64) == 0)) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_walk index=%u proc=0x%016llx",
+                  index, (unsigned long long)proc);
+        }
+        (void)slide;
         if (strncmp(name, wanted, sizeof(name) - 1) == 0) {
             RCLog(gRCProcFindLogger,
-                  @"RC DUO PROC-FIND name_hit name=%s pid=%u proc=0x%016llx index=%u",
-                  wanted, pid, (unsigned long long)proc, index);
+                  @"RC DUO PROC-FIND name_hit name=%s pid=%u proc=0x%016llx backward=%d index=%u",
+                  wanted, pid, (unsigned long long)proc, backward, index);
             *procOut = proc;
             if (pidOut) *pidOut = (pid_t)pid;
+            if (error) *error = nil;
             return YES;
         }
-        if (!RCRead64(proc + o->proc_list_next, &raw, error,
-                      @"proc.p_list.le_next")) return NO;
+        uint64_t raw = 0;
+        if (!RCRead64(proc + linkOffset, &raw, error,
+                      backward ? @"proc.p_list.le_prev"
+                                : @"proc.p_list.le_next")) {
+            return NO;
+        }
         if (!raw) break;
         uint64_t next = RCPointerForAccess(raw);
-        if (next == proc || next == previousProc) break;
+        if (backward) next -= o->proc_list_next;
+        if (next == proc || next == previousProc || !RCIsKernelPointer(next)) {
+            break;
+        }
         previousProc = proc;
         proc = next;
+    }
+    return NO;
+}
+
+static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
+                                uint64_t *procOut, pid_t *pidOut,
+                                NSError **error) {
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    if (o->allproc != 0) {
+        uint64_t raw = 0;
+        if (!RCRead64(o->allproc + slide, &raw, error,
+                      @"allproc.lh_first")) return NO;
+        uint64_t head = RCPointerForAccess(raw);
+        if (RCWalkProcListForName(head, wanted, slide, NO,
+                                  procOut, pidOut, error)) {
+            return YES;
+        }
+        if (error) *error = nil;
+    } else {
+        /* No static allproc for this target (iPhone14,7 / 24A446): seed
+         * the walk from our own proc via the pid_hash table, then scan
+         * the list forward and backward. */
+        uint64_t seed = 0;
+        NSError *seedError = nil;
+        if (RCResolveProcByPID((pid_t)getpid(), slide, &seed, &seedError) &&
+            RCIsKernelPointer(seed)) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_walk_seeded seed=0x%016llx",
+                  (unsigned long long)seed);
+            if (RCWalkProcListForName(seed, wanted, slide, NO,
+                                      procOut, pidOut, error)) {
+                return YES;
+            }
+            if (error) *error = nil;
+            if (RCWalkProcListForName(seed, wanted, slide, YES,
+                                      procOut, pidOut, error)) {
+                return YES;
+            }
+            if (error) *error = nil;
+        } else {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_walk_seed_failed err=%@",
+                  seedError.localizedDescription ?: @"?");
+        }
     }
     if (error) *error = RCError(24, [NSString stringWithFormat:
         @"process %s was absent from allproc", wanted]);
